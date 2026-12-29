@@ -1,5 +1,6 @@
 import QRCode, { type BitMatrix } from "qrcode"
 import jsQR from "jsqr"
+import { payloadMap } from "@/lib/qr-payload"
 
 export function guideRadius(cell: number) {
   return Math.max(1, Math.round(cell * 0.15))
@@ -14,17 +15,18 @@ export type Target = Point & { dark: boolean }
 export type Template = {
   url: string
   modules: BitMatrix
+  payload: Uint8Array
   side: number
   cell: number
   margin: number
   size: number
   targets: Target[]
   locked: Uint8Array
-  markers: HTMLCanvasElement
+  markers: Path2D
 }
 
 export function createTemplate(url: string): Template | null {
-  let modules: BitMatrix | undefined
+  let symbol: QRCode.QRCode | undefined
   try {
     // Use the smallest possible grid and the same mask as the handwritten example.
     const options = { maskPattern: 6 } as const
@@ -32,26 +34,45 @@ export function createTemplate(url: string): Template | null {
       ...options,
       errorCorrectionLevel: "L",
     })
-    modules = compact.modules
+    symbol = compact
     for (const level of ["M", "Q", "H"] as const) {
       const candidate = QRCode.create(url, {
         ...options,
         errorCorrectionLevel: level,
       })
       if (candidate.version !== compact.version) break
-      modules = candidate.modules
+      symbol = candidate
     }
   } catch (error) {
     if (!(error instanceof Error && error.message.includes("too big")))
       throw error
-    if (!modules) return null
+    if (!symbol) return null
   }
+  const { modules } = symbol
   const n = modules.size
   const cell = Math.min(32, 2 * Math.floor(1200 / (n + 8)))
   const side = n * cell
   const margin = 4 * cell
   const size = side + 2 * margin
-  const markers = layer(side)
+  const markers = new Path2D()
+  // Three concentric squares, filled even-odd. Keep every module center
+  // unchanged, including the single dark center of an alignment pattern.
+  function addMarker(col: number, row: number, span: 5 | 7) {
+    for (let inset = 0; inset < 3; inset++) {
+      const width = (span - 2 * inset) * cell
+      const radius = cell * (span === 7 ? 0.85 : 0.55) * (1 - inset * 0.2)
+      markers.roundRect(
+        (col + inset) * cell,
+        (row + inset) * cell,
+        width,
+        width,
+        radius
+      )
+    }
+  }
+  addMarker(0, 0, 7)
+  addMarker(n - 7, 0, 7)
+  addMarker(0, n - 7, 7)
   const locked = new Uint8Array(n * n)
   const targets: Target[] = []
   for (let row = 0; row < n; row++) {
@@ -74,8 +95,13 @@ export function createTemplate(url: string): Template | null {
           modules.isReserved(row, 7))
       if (finder || alignment) {
         locked[row * n + col] = 1
-        markers.fillStyle = modules.get(row, col) ? "black" : "white"
-        markers.fillRect(col * cell, row * cell, cell, cell)
+        if (
+          alignment &&
+          !locked[(row - 1) * n + col] &&
+          !locked[row * n + col - 1]
+        ) {
+          addMarker(col, row, 5)
+        }
         continue
       }
       targets.push({
@@ -88,13 +114,14 @@ export function createTemplate(url: string): Template | null {
   return {
     url,
     modules,
+    payload: payloadMap(symbol),
     cell,
     side,
     margin,
     size,
     targets,
     locked,
-    markers: markers.canvas,
+    markers,
   }
 }
 
@@ -112,7 +139,11 @@ export function composite(
   clean.fillStyle = "white"
   clean.fillRect(0, 0, board.size, board.size)
   clean.drawImage(ink, board.margin, board.margin)
-  clean.drawImage(board.markers, board.margin, board.margin)
+  clean.save()
+  clean.translate(board.margin, board.margin)
+  clean.fillStyle = "black"
+  clean.fill(board.markers, "evenodd")
+  clean.restore()
 }
 
 export function checkScan(canvas: HTMLCanvasElement, url: string): boolean {

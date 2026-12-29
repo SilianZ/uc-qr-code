@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Moon, Sun } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Hint } from "@/components/hint"
 import { ThemeProvider as NextThemesProvider, useTheme } from "next-themes"
 
 function ThemeProvider({
@@ -46,19 +47,20 @@ function useToggleTheme() {
 function ThemeToggle() {
   const toggle = useToggleTheme()
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      title="Toggle theme (D)"
-      aria-keyshortcuts="D"
-      onClick={toggle}
-    >
-      <Moon className="dark:hidden" aria-hidden />
-      <Sun className="hidden dark:block" aria-hidden />
-      <span className="sr-only dark:hidden">Switch to dark mode</span>
-      <span className="sr-only hidden dark:block">Switch to light mode</span>
-    </Button>
+    <Hint label="Toggle theme (D)">
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        aria-keyshortcuts="D"
+        onClick={toggle}
+      >
+        <Moon className="dark:hidden" aria-hidden />
+        <Sun className="hidden dark:block" aria-hidden />
+        <span className="sr-only dark:hidden">Switch to dark mode</span>
+        <span className="sr-only hidden dark:block">Switch to light mode</span>
+      </Button>
+    </Hint>
   )
 }
 

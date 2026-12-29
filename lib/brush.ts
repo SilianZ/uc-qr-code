@@ -270,9 +270,10 @@ export function settlePath(stroke: Stroke, board: Template) {
 export function painter(
   ink: CanvasRenderingContext2D,
   brush: Brush,
-  board: Template
+  board: Template,
+  vector = false
 ) {
-  const stamp = createStamp(brush)
+  const stamp = vector ? null : createStamp(brush)
   const radius = brush.width / 2
   let visible = false
   function paint({ x, y }: Point) {
@@ -283,13 +284,29 @@ export function painter(
     // Keep the eraser at full width so it can remove ink right up to the gutter.
     const size = erase ? brush.width : width
     if (erase) ink.globalCompositeOperation = "destination-out"
-    ink.drawImage(
-      stamp,
-      Math.round(x - size / 2),
-      Math.round(y - size / 2),
-      size,
-      size
-    )
+    if (stamp) {
+      ink.drawImage(
+        stamp,
+        Math.round(x - size / 2),
+        Math.round(y - size / 2),
+        size,
+        size
+      )
+    } else {
+      // The zoomed viewport can resolve fractions of a QR export pixel.
+      ink.fillStyle = brush.color
+      ink.beginPath()
+      ink.ellipse(
+        x,
+        y,
+        size / 2,
+        size / (brush.tool === "marker" ? 4 : 2),
+        Math.PI / 4,
+        0,
+        2 * Math.PI
+      )
+      ink.fill()
+    }
     if (erase) ink.globalCompositeOperation = "source-over"
   }
 

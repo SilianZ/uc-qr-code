@@ -2,6 +2,7 @@ import { useState } from "react"
 import { Check, Palette } from "lucide-react"
 import { HexColorPicker } from "react-colorful"
 import { Button } from "@/components/ui/button"
+import { Hint } from "@/components/hint"
 import {
   Field,
   FieldError,
@@ -48,32 +49,33 @@ export function BrushColor({
         setOpen(next)
       }}
     >
-      <PopoverTrigger
-        disabled={disabled}
-        aria-label="Custom color"
-        title="Custom color"
-        render={
-          <Button
-            variant="outline"
-            size="icon-lg"
-            className="rounded-full transition-none"
-          />
-        }
-      >
-        {custom ? (
-          <span
-            className="grid size-7 shrink-0 place-items-center rounded-full"
-            style={{
-              backgroundColor: color,
-              color: isDarkInk(color) ? "white" : "black",
-            }}
-          >
-            <Check aria-hidden />
-          </span>
-        ) : (
-          <Palette data-icon="inline-start" />
-        )}
-      </PopoverTrigger>
+      <Hint label="Custom color">
+        <PopoverTrigger
+          disabled={disabled}
+          aria-label="Custom color"
+          render={
+            <Button
+              variant="outline"
+              size="icon-lg"
+              className="rounded-full transition-none"
+            />
+          }
+        >
+          {custom ? (
+            <span
+              className="grid size-7 shrink-0 place-items-center rounded-full"
+              style={{
+                backgroundColor: color,
+                color: isDarkInk(color) ? "white" : "black",
+              }}
+            >
+              <Check aria-hidden />
+            </span>
+          ) : (
+            <Palette data-icon="inline-start" />
+          )}
+        </PopoverTrigger>
+      </Hint>
       <PopoverContent
         align="end"
         sideOffset={8}

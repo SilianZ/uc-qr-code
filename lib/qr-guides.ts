@@ -1,4 +1,11 @@
-import { stampWidth, type Brush } from "@/lib/brush"
+import {
+  painter,
+  stampWidth,
+  touchUp,
+  type Brush,
+  type Stroke,
+} from "@/lib/brush"
+import type { Action } from "@/lib/drawing-replay"
 import {
   guideRadius,
   type Point,
@@ -33,20 +40,127 @@ export function inspectInk(
   return { missed, crossed }
 }
 
-export function drawPaper(
-  canvas: HTMLCanvasElement,
-  board: Template,
-  ink: HTMLCanvasElement,
+type View = Point & { scale: number }
+export type Transition = { stroke: Stroke; from: Point[]; amount: number }
+
+// Cache only the visible ink, not a scale²-sized bitmap of the whole board.
+// Scan checks and downloads continue to use the original export surface.
+export function createPaperRenderer(board: Template) {
+  const cache = document.createElement("canvas")
+  const saved = cache.getContext("2d")!
+  const payload = new Path2D()
+  const { cell, modules, payload: map } = board
+  for (let row = 0; row < modules.size; row++) {
+    for (let col = 0; col < modules.size;) {
+      if (!map[row * modules.size + col]) {
+        col++
+        continue
+      }
+      const start = col
+      while (col < modules.size && map[row * modules.size + col]) col++
+      // Round only exposed corners so adjacent rows still join flush.
+      const above = (row - 1) * modules.size
+      const below = (row + 1) * modules.size
+      const radius = cell * 0.4
+      payload.roundRect(start * cell, row * cell, (col - start) * cell, cell, [
+        map[above + start] ? 0 : radius,
+        map[above + col - 1] ? 0 : radius,
+        map[below + col - 1] ? 0 : radius,
+        map[below + start] ? 0 : radius,
+      ])
+    }
+  }
+  let previous: View | undefined
+  let previousHeight = 0
+  let lastAction: Action | undefined
+  let count = 0
+
+  return function drawPaper(
+    canvas: HTMLCanvasElement,
+    ink: HTMLCanvasElement,
+    progress: Progress | null,
+    view: View,
+    availableHeight: number,
+    edge: number,
+    history: Action[],
+    index: number,
+    showPayload: boolean,
+    live?: Stroke,
+    transition?: Transition
+  ) {
+    const ctx = canvas.getContext("2d")!
+    const { width, height } = canvas
+    const scale = (edge * view.scale) / board.side
+    const left = width / 2 + edge * (view.x - view.scale / 2)
+    const top = availableHeight / 2 + edge * (view.y - view.scale / 2)
+    ctx.resetTransform()
+    ctx.clearRect(0, 0, width, height)
+    if (scale > 1) {
+      const end = transition ? index - 1 : index
+      if (
+        previous !== view ||
+        previousHeight !== availableHeight ||
+        cache.width !== width ||
+        cache.height !== height ||
+        count !== end ||
+        lastAction !== history[end - 1]
+      ) {
+        if (cache.width !== width || cache.height !== height) {
+          cache.width = width
+          cache.height = height
+        } else {
+          saved.resetTransform()
+          saved.clearRect(0, 0, width, height)
+        }
+        saved.setTransform(scale, 0, 0, scale, left, top)
+        const start = end ? history.lastIndexOf("clear", end - 1) + 1 : 0
+        for (let i = start; i < end; i++) {
+          const action = history[i]
+          if (action === "clear") continue
+          if ("fixes" in action) touchUp(saved, board.cell, action.fixes)
+          else painter(saved, action, board, true).render(action.points)
+        }
+        previous = view
+        previousHeight = availableHeight
+        lastAction = history[end - 1]
+        count = end
+      }
+      ctx.drawImage(cache, 0, 0)
+      ctx.setTransform(scale, 0, 0, scale, left, top)
+      if (live) {
+        const brush = painter(ctx, live, board, true)
+        for (const point of live.points) brush.sample(point)
+      } else if (transition) {
+        const { stroke, from, amount } = transition
+        painter(ctx, stroke, board, true).render(stroke.points, from, amount)
+      }
+    } else {
+      ctx.setTransform(scale, 0, 0, scale, left, top)
+      ctx.drawImage(ink, 0, 0)
+    }
+    ctx.fillStyle = "white"
+    ctx.globalCompositeOperation = "destination-over"
+    ctx.fillRect(0, 0, board.side, board.side)
+    ctx.globalCompositeOperation = "source-over"
+    if (progress) {
+      ctx.fillStyle = "rgb(255 255 255 / 32%)"
+      ctx.fillRect(0, 0, board.side, board.side)
+    }
+    ctx.fillStyle = "black"
+    ctx.fill(board.markers, "evenodd")
+    if (showPayload) {
+      ctx.fillStyle = "rgb(38 217 162 / 30%)"
+      ctx.fill(payload)
+    }
+    drawGuides(ctx, board, progress)
+  }
+}
+
+function drawGuides(
+  ctx: CanvasRenderingContext2D,
+  { cell, targets }: Template,
   progress: Progress | null
 ) {
-  const { side, cell, targets } = board
-  const ctx = canvas.getContext("2d")!
-  ctx.fillStyle = "white"
-  ctx.fillRect(0, 0, side, side)
-  ctx.globalAlpha = progress ? 0.68 : 1
-  ctx.drawImage(ink, 0, 0)
-  ctx.globalAlpha = 1
-  ctx.drawImage(board.markers, 0, 0)
   if (!progress) return
   const r = guideRadius(cell)
   ctx.lineWidth = Math.max(1, cell * 0.055)
