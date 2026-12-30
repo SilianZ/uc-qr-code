@@ -50,54 +50,6 @@ export function createStamp({ width, color, tool }: Brush) {
   return mask.canvas
 }
 
-// The radius is less than half a cell, so only the containing cell can win.
-function attach(
-  point: Point,
-  board: Template,
-  tool: Tool,
-  previous?: Point
-): Point {
-  const { cell, modules, locked, side } = board
-  const { x, y } = point
-  if (tool === "eraser" || x < 0 || y < 0 || x >= side || y >= side)
-    return point
-  const col = Math.floor(x / cell)
-  const row = Math.floor(y / cell)
-  if (locked[row * modules.size + col] || !modules.get(row, col)) return point
-
-  let dx = (col + 0.5) * cell - x
-  let dy = (row + 0.5) * cell - y
-  // Keep a continuous line on a row of targets instead of repeatedly
-  // pulling it away from and then back toward the pointer between dots.
-  if (previous) {
-    const vx = Math.abs(x - previous.x)
-    const vy = Math.abs(y - previous.y)
-    const across = vx > 2 * vy
-    const down = vy > 2 * vx
-    if (across || down) {
-      const nextCol = across ? col - Math.sign(dx) : col
-      const nextRow = down ? row - Math.sign(dy) : row
-      if (
-        nextCol >= 0 &&
-        nextCol < modules.size &&
-        nextRow >= 0 &&
-        nextRow < modules.size &&
-        !locked[nextRow * modules.size + nextCol] &&
-        modules.get(nextRow, nextCol)
-      ) {
-        if (across) dx = 0
-        else dy = 0
-      }
-    }
-  }
-  const distance = Math.hypot(dx, dy) / cell
-  if (distance >= 0.48) return point
-  // Ease into the target instead of jumping when entering its capture radius.
-  const t = Math.min(1, (0.48 - distance) / 0.2)
-  const pull = t * t * (3 - 2 * t)
-  return { x: x + dx * pull, y: y + dy * pull }
-}
-
 // Test the entire raster stamp, including a narrow white gutter. Painting
 // first and masking the locked cells afterward leaves flat, sliced-off ends.
 function fits(x: number, y: number, width: number, board: Template) {
@@ -144,123 +96,212 @@ export function stampWidth(
   return low
 }
 
-// Route a whole crossing to one side. Pushing each sample radially would
-// send opposite halves of a straight stroke back through the same circle.
-function avoidCircles(path: Point[], board: Template, brush: Brush) {
-  const { cell, side, modules, locked } = board
-  const gap = Math.min(cell * 0.47, clearRadius(cell) + brush.width / 2 + 1)
-  const dotted = brush.tool === "dots"
-  for (let i = 0; i < path.length; i++) {
-    const p = path[i]
+// Each visit to a module gets a single attachment, at closest approach.
+// Pinning every nearby sample bunches up ink on the way in and out.
+function visits(
+  points: Point[],
+  board: Template,
+  radius: number,
+  endpointRadius = radius
+) {
+  const { cell, modules, locked, side } = board
+  const hits: {
+    index: number
+    center: Point
+    distance: number
+    dark: boolean
+  }[] = []
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]
     if (p.x < 0 || p.y < 0 || p.x >= side || p.y >= side) continue
     const col = Math.floor(p.x / cell)
     const row = Math.floor(p.y / cell)
-    if (locked[row * modules.size + col] || modules.get(row, col)) continue
+    if (locked[row * modules.size + col]) continue
     const x = (col + 0.5) * cell
     const y = (row + 0.5) * cell
-    const distance = Math.hypot(p.x - x, p.y - y)
-    if (distance >= gap) continue
-
-    if (dotted || path.length === 1) {
-      // An isolated stamp takes the shortest way out, toward the board on ties.
-      const angle = distance
-        ? Math.atan2(p.y - y, p.x - x)
-        : Math.atan2(side / 2 - y, side / 2 - x)
-      for (const turn of [0, Math.PI / 2, -Math.PI / 2, Math.PI]) {
-        const px = x + gap * Math.cos(angle + turn)
-        const py = y + gap * Math.sin(angle + turn)
-        if (!stampWidth(px, py, brush.width, board)) continue
-        path[i] = { x: px, y: py }
-        break
-      }
-      continue
-    }
-
-    const start = i
-    while (
-      i + 1 < path.length &&
-      Math.hypot(path[i + 1].x - x, path[i + 1].y - y) < gap
-    )
+    let distance = Math.hypot(p.x - x, p.y - y)
+    // Pen landings and lifts may stop just short of the end of a row.
+    const endpoint = i === 0 || i === points.length - 1
+    if (distance >= (endpoint ? endpointRadius : radius)) continue
+    let index = i
+    while (i + 1 < points.length) {
+      const q = points[i + 1]
+      const d = Math.hypot(q.x - x, q.y - y)
+      if (d >= radius) break
       i++
-    const a = path[Math.max(0, start - 1)]
-    const b = path[Math.min(path.length - 1, i + 1)]
-    const length = Math.hypot(b.x - a.x, b.y - a.y)
-    let nx = length ? (a.y - b.y) / length : 0
-    let ny = length ? (b.x - a.x) / length : 1
-    // Favor the side the user approached from. For a center hit choose a
-    // consistent side, so reversing the stroke doesn't change its route.
-    const offset = (a.x - x) * nx + (a.y - y) * ny
-    const tie =
-      Math.abs(ny) >= Math.abs(nx)
-        ? ny * (side / 2 - y || 1)
-        : nx * (side / 2 - x || 1)
-    if ((Math.abs(offset) < 0.5 ? tie : offset) < 0) {
-      nx = -nx
-      ny = -ny
-    }
-    // Near a finder or the paper edge, take the open side of the circle.
-    if (
-      !stampWidth(x + nx * gap, y + ny * gap, brush.width, board) &&
-      stampWidth(x - nx * gap, y - ny * gap, brush.width, board)
-    ) {
-      nx = -nx
-      ny = -ny
-    }
-    for (let j = start; j <= i; j++) {
-      const q = path[j]
-      const along = (q.x - x) * ny - (q.y - y) * nx
-      const across = Math.sqrt(Math.max(0, gap * gap - along * along))
-      path[j] = {
-        x: x + along * ny + across * nx,
-        y: y - along * nx + across * ny,
+      if (d < distance) {
+        distance = d
+        index = i
       }
     }
+    hits.push({
+      index,
+      center: { x, y },
+      distance,
+      dark: !!modules.get(row, col),
+    })
   }
+  return hits
 }
 
-// Pair corresponding samples before and after smoothing so the animation
-// moves each part of the stroke locally, regardless of pointer event rate.
-export function settlePath(stroke: Stroke, board: Template) {
-  const { points, tool } = stroke
-  const raw: Point[] = []
-  if (tool === "dots") {
-    // Each dot has one destination. Never respace the dots during the morph.
-    points.forEach(sampler(stroke, (point) => raw.push(point)))
-  } else {
-    const spacing = board.cell / 10
-    raw.push(points[0])
-    for (let i = 1; i < points.length; i++) {
-      const start = points[i - 1]
-      const dx = points[i].x - start.x
-      const dy = points[i].y - start.y
-      const steps = Math.ceil(Math.hypot(dx, dy) / spacing)
-      for (let j = 1; j <= steps; j++) {
-        raw.push({
-          x: start.x + (dx * j) / steps,
-          y: start.y + (dy * j) / steps,
-        })
+// Minimize weighted position error + squared second differences along
+// arc length. Each bend couples three neighbors, so the normal matrix has
+// only two bands below the diagonal. Factor once for both coordinates.
+function elasticFit(raw: Point[], board: Template, width: number) {
+  const n = raw.length
+  const diag = new Float64Array(n)
+  const near = new Float64Array(n)
+  const far = new Float64Array(n)
+  const path = raw.map(({ x, y }) => ({ x, y }))
+  const anchors = visits(
+    raw,
+    board,
+    board.cell * 0.495,
+    board.cell * 0.6
+  ).filter((hit) => hit.dark)
+  const gap = Math.min(
+    board.cell * 0.47,
+    clearRadius(board.cell) + width / 2 + 1
+  )
+  const bend = 100
+  const constraints = new Map<number, Point>()
+
+  function pin(i: number, x: number, y: number, weight: number) {
+    diag[i] += weight
+    path[i].x += weight * x
+    path[i].y += weight * y
+  }
+
+  // Solve the unconstrained curve first. An outside corner can already
+  // clear a light module after smoothing; don't detour around it twice.
+  for (let pass = 0; pass < 5; pass++) {
+    const contacts = pass
+      ? visits(path, board, gap).filter((hit) => !hit.dark)
+      : []
+    if (pass && !contacts.length) break
+    diag.fill(1)
+    near.fill(0)
+    far.fill(0)
+    for (const {
+      index: i,
+      center: { x, y },
+      distance,
+    } of contacts) {
+      const a = path[Math.max(0, i - 4)]
+      const b = path[Math.min(n - 1, i + 4)]
+      const length = Math.hypot(b.x - a.x, b.y - a.y)
+      let nx = length ? (a.y - b.y) / length : 0
+      let ny = length ? (b.x - a.x) / length : 1
+      const side = nx * (path[i].x - x) + ny * (path[i].y - y)
+      const tie = nx * (board.side / 2 - x) + ny * (board.side / 2 - y)
+      if ((Math.abs(side) < 0.5 ? tie || ny || nx : side) < 0) {
+        nx = -nx
+        ny = -ny
+      }
+      if ((i === 0 || i === n - 1) && distance > 0.5) {
+        nx = (path[i].x - x) / distance
+        ny = (path[i].y - y) / distance
+      }
+      if (
+        !stampWidth(x + gap * nx, y + gap * ny, width, board) &&
+        stampWidth(x - gap * nx, y - gap * ny, width, board)
+      ) {
+        nx = -nx
+        ny = -ny
+      }
+      constraints.set(i, { x: x + gap * nx, y: y + gap * ny })
+    }
+    for (let i = 0; i < n; i++) {
+      path[i].x = raw[i].x
+      path[i].y = raw[i].y
+    }
+    pin(0, raw[0].x, raw[0].y, 3)
+    pin(n - 1, raw[n - 1].x, raw[n - 1].y, 3)
+    for (const { index, center } of anchors) pin(index, center.x, center.y, 70)
+    for (const [i, p] of constraints) pin(i, p.x, p.y, 32)
+
+    for (let i = 2; i < n; i++) {
+      diag[i - 2] += bend
+      diag[i - 1] += 4 * bend
+      diag[i] += bend
+      near[i - 1] -= 2 * bend
+      near[i] -= 2 * bend
+      far[i] = bend
+    }
+    for (let i = 0; i < n; i++) {
+      if (i >= 2) {
+        far[i] /= diag[i - 2]
+        near[i] -= far[i] * near[i - 1]
+        path[i].x -= far[i] * path[i - 2].x
+        path[i].y -= far[i] * path[i - 2].y
+      }
+      if (i >= 1) {
+        near[i] /= diag[i - 1]
+        path[i].x -= near[i] * path[i - 1].x
+        path[i].y -= near[i] * path[i - 1].y
+      }
+      diag[i] = Math.sqrt(diag[i] - near[i] ** 2 - far[i] ** 2)
+      path[i].x /= diag[i]
+      path[i].y /= diag[i]
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      const p = path[i]
+      p.x /= diag[i]
+      p.y /= diag[i]
+      if (i >= 1) {
+        path[i - 1].x -= near[i] * p.x
+        path[i - 1].y -= near[i] * p.y
+      }
+      if (i >= 2) {
+        path[i - 2].x -= far[i] * p.x
+        path[i - 2].y -= far[i] * p.y
       }
     }
   }
+  return path
+}
 
-  // A forward and backward pass suppress jitter without a trailing lag.
-  const smooth = raw.slice()
-  const radius = board.cell * 0.16
-  function filter(i: number, previous: number) {
-    const p = raw[i]
-    const distance = Math.hypot(p.x - raw[previous].x, p.y - raw[previous].y)
-    const weight = Math.exp(-distance / radius)
-    smooth[i] = {
-      x: smooth[i].x + (smooth[previous].x - smooth[i].x) * weight,
-      y: smooth[i].y + (smooth[previous].y - smooth[i].y) * weight,
-    }
-  }
-  for (let i = 1; i < smooth.length - 1; i++) filter(i, i - 1)
-  for (let i = smooth.length - 2; i > 0; i--) filter(i, i + 1)
-  const aligned = smooth.map((p, i) =>
-    attach(p, board, tool, tool === "dots" ? undefined : smooth[i - 1])
+function alignStamp(p: Point, board: Template, width: number) {
+  const hit = visits([p], board, board.cell * 0.48)[0]
+  if (!hit) return p
+  if (hit.dark) return hit.center
+  const gap = Math.min(
+    board.cell * 0.47,
+    clearRadius(board.cell) + width / 2 + 1
   )
-  avoidCircles(aligned, board, stroke)
+  if (hit.distance >= gap) return p
+  const { x, y } = hit.center
+  const angle = Math.atan2(p.y - y, p.x - x)
+  for (const turn of [0, Math.PI / 2, -Math.PI / 2, Math.PI]) {
+    const px = x + gap * Math.cos(angle + turn)
+    const py = y + gap * Math.sin(angle + turn)
+    if (stampWidth(px, py, width, board)) return { x: px, y: py }
+  }
+  return p
+}
+
+export function settlePath(stroke: Stroke, board: Template) {
+  const { points, tool, width } = stroke
+  if (tool === "eraser") return { raw: points, aligned: points, moved: false }
+  // Uniform arc length keeps the fit independent of stylus event frequency.
+  const raw: Point[] = []
+  const dotted = tool === "dots"
+  points.forEach(
+    sampler(dotted ? stroke : { ...stroke, width: board.cell / 2 }, (p) =>
+      raw.push(p)
+    )
+  )
+  if (!dotted && raw.length) {
+    const end = points[points.length - 1]
+    const last = raw[raw.length - 1]
+    if (Math.hypot(end.x - last.x, end.y - last.y) > board.cell / 16)
+      raw.push(end)
+    else raw[raw.length - 1] = end
+  }
+  const aligned =
+    dotted || raw.length < 2
+      ? raw.map((p) => alignStamp(p, board, width))
+      : elasticFit(raw, board, width)
   const moved = aligned.some(
     (p, i) => Math.abs(p.x - raw[i].x) > 0.5 || Math.abs(p.y - raw[i].y) > 0.5
   )

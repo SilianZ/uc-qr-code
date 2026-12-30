@@ -10,7 +10,9 @@ import {
 import { painter, touchUp, type Stroke } from "@/lib/brush"
 import { composite, layer, type Target, type Template } from "@/lib/qr-board"
 
-export type Action = Stroke | { fixes: Target[] } | "clear"
+import { drawLettering, type Lettering } from "@/lib/qr-lettering"
+
+export type Action = Stroke | { fixes: Target[] } | Lettering | "clear"
 
 export function drawAction(
   ink: CanvasRenderingContext2D,
@@ -19,6 +21,7 @@ export function drawAction(
   count?: number
 ) {
   if (action === "clear") ink.clearRect(0, 0, board.side, board.side)
+  else if ("outline" in action) drawLettering(ink, board, action, count)
   else if ("fixes" in action)
     touchUp(
       ink,
@@ -33,8 +36,10 @@ export function drawAction(
 
 // Weight continuous strokes by distance so a slowly sampled curve and a fast
 // straight line play at the same speed. Dots and touch-ups appear one by one.
-function timing(action: Action, cell: number) {
+function timing(action: Action, { cell, side }: Template) {
   if (action === "clear") return { length: 0, count: 0 }
+  if ("outline" in action)
+    return { length: side * action.lineCount, count: side }
   if ("fixes" in action)
     return {
       length: action.fixes.length * cell * 0.45,
@@ -61,7 +66,7 @@ export function createReplay(
   actions: Action[],
   output: CanvasRenderingContext2D
 ) {
-  const timeline = actions.map((action) => timing(action, board.cell))
+  const timeline = actions.map((action) => timing(action, board))
   const length = timeline.reduce((sum, entry) => sum + entry.length, 0)
   const ink = layer(board.side)
   const partial = layer(board.side)

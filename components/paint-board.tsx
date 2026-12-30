@@ -2,6 +2,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent,
@@ -11,6 +12,7 @@ import {
   CircleCheck,
   ChevronDown,
   Download,
+  Shuffle,
   Ellipsis,
   Eraser,
   WandSparkles,
@@ -52,6 +54,7 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd"
 import { Separator } from "@/components/ui/separator"
 import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   Card,
@@ -77,12 +80,13 @@ import {
   type Progress,
 } from "@/lib/qr-guides"
 import {
-  checkScan,
+  scanArtwork,
   composite,
   layer,
   type Point,
   type Template,
 } from "@/lib/qr-board"
+import { shuffleLettering, type Artwork } from "@/lib/qr-lettering"
 import { cn } from "@/lib/utils"
 
 type Scan =
@@ -134,36 +138,42 @@ type Gesture = {
 }
 
 export function PaintBoard({
-  board,
+  board: template,
+  art,
   onChangeUrl,
   showIntro,
   dismissIntro,
 }: {
   board: Template
+  art: Artwork | null
   onChangeUrl: () => void
   showIntro: boolean
   dismissIntro: () => void
 }) {
+  const [board, setBoard] = useState(template)
   const { url, size, side, cell } = board
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"
-  const [ink] = useState(() => layer(side))
+  const [ink] = useState(() => {
+    const ctx = layer(side)
+    if (art) drawAction(ctx, board, art.lettering)
+    return ctx
+  })
   const [base] = useState(() => layer(side))
-  const [drawPaper] = useState(() => createPaperRenderer(board))
+  const drawPaper = useMemo(() => createPaperRenderer(board), [board])
   const transition = useRef<Transition | null>(null)
   const settling = useRef<(() => void) | null>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const paper = useRef<HTMLCanvasElement>(null)
   const cursor = useRef<HTMLSpanElement>(null)
-  const [view, setView] = useState("draw")
+  const [view, setView] = useState(art ? "preview" : "draw")
   const [animation, setAnimation] = useState<Action[] | null>(null)
   const [guides, setGuides] = useState(true)
   const hint = useRef<HTMLSpanElement>(null)
   const loupe = useRef<HTMLCanvasElement>(null)
   const [dots] = useState(() => board.targets.filter((t) => t.dark))
-  const [progress, setProgress] = useState<Progress>(() => ({
-    missed: dots,
-    crossed: [],
-  }))
+  const [progress, setProgress] = useState<Progress>(() =>
+    art ? inspectInk(ink, board) : { missed: dots, crossed: [] }
+  )
   const [tool, setTool] = useState<Tool>("pen")
   const [color, setColor] = useState(colors.Black)
   const [width, setWidth] = useState(() => Math.round(cell * 0.33))
@@ -176,29 +186,30 @@ export function PaintBoard({
   const [guideOpen, setGuideOpen] = useState(false)
   const [repairOpen, setRepairOpen] = useState(false)
   const [toolsVisible, setToolsVisible] = useState(true)
-  const history = useRef<Action[]>([])
-  const [index, setIndex] = useState(0)
-  const [length, setLength] = useState(0)
-  const [canClear, setCanClear] = useState(false)
+  const history = useRef<Action[]>(art ? [art.lettering] : [])
+  const [index, setIndex] = useState(art ? 1 : 0)
+  const [length, setLength] = useState(art ? 1 : 0)
+  const [canClear, setCanClear] = useState(!!art)
+  const [hasLettering, setHasLettering] = useState(!!art)
   const active = useRef<Gesture | null>(null)
   const frame = useRef(0)
   const timer = useRef(0)
-  const [scan, setScan] = useState<Scan>("Draw to start")
+  const [scan, setScan] = useState<Scan>(art?.scan ?? "Draw to start")
   const [exportFailed, setExportFailed] = useState(false)
   const verified =
     !drawing && (scan === "Scan passed" || scan === "Full size only")
   const failed = scan === "Not readable" || scan === "Scan check unavailable"
   const covered = dots.length - progress.missed.length
-  const readable = useRef(false)
+  const readable = useRef(!!art)
   const successToast = useRef<string | null>(null)
 
   useLayoutEffect(() => {
-    composite(canvas.current!.getContext("2d")!, board, ink.canvas)
+    composite(canvas.current!.getContext("2d")!, template, ink.canvas)
     return () => {
       cancelAnimationFrame(frame.current)
       clearTimeout(timer.current)
     }
-  }, [ink, board])
+  }, [ink, template])
 
   const redraw = useRef<() => void>(() => {})
   useLayoutEffect(() => {
@@ -292,14 +303,14 @@ export function PaintBoard({
     setExportFailed(false)
   }
 
-  function rescan(hasInk: boolean) {
+  function rescan(hasInk: boolean, target = board) {
     settling.current = null
     transition.current = null
     invalidate()
     cancelAnimationFrame(frame.current)
     frame.current = 0
-    composite(canvas.current!.getContext("2d")!, board, ink.canvas)
-    const next = inspectInk(ink, board)
+    composite(canvas.current!.getContext("2d")!, target, ink.canvas)
+    const next = inspectInk(ink, target)
     setProgress(next)
     if (!hasInk) {
       readable.current = false
@@ -307,7 +318,8 @@ export function PaintBoard({
     }
     timer.current = window.setTimeout(() => {
       try {
-        if (!checkScan(canvas.current!, url)) {
+        const result = scanArtwork(canvas.current!, target)
+        if (!result) {
           readable.current = false
           setScan(
             next.missed.length || next.crossed.length
@@ -316,17 +328,8 @@ export function PaintBoard({
           )
           return
         }
-        const small = layer(Math.max(320, (board.modules.size + 8) * 8))
-        small.imageSmoothingQuality = "high"
-        small.drawImage(
-          canvas.current!,
-          0,
-          0,
-          small.canvas.width,
-          small.canvas.height
-        )
-        const smallPassed = checkScan(small.canvas, url)
-        setScan(smallPassed ? "Scan passed" : "Full size only")
+        const smallPassed = result === "Scan passed"
+        setScan(result)
         if (!readable.current) {
           successToast.current = toast.add({
             type: "success",
@@ -344,6 +347,43 @@ export function PaintBoard({
         setScan("Scan check unavailable")
       }
     }, 150)
+  }
+
+  function changeMarkers(sketch: boolean) {
+    const next = sketch
+      ? { ...template, markers: template.sketchMarkers }
+      : template
+    setBoard(next)
+    rescan(canClear, next)
+  }
+
+  function shuffle() {
+    const actions = history.current
+    const first = actions[0]
+    if (first === "clear" || !("outline" in first)) return
+    const output = layer(size)
+    // Try on the scratch layer so a failed scan never replaces the preview.
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const next = shuffleLettering(base, board, first, attempt)
+      for (let i = 1; i < index; i++) drawAction(base, board, actions[i])
+      composite(output, board, base.canvas)
+      const result = scanArtwork(output.canvas, board)
+      if (!result || (scan === "Scan passed" && result !== "Scan passed"))
+        continue
+      actions[0] = next
+      ink.clearRect(0, 0, side, side)
+      ink.drawImage(base.canvas, 0, 0)
+      canvas.current!.getContext("2d")!.drawImage(output.canvas, 0, 0)
+      setScan(result)
+      setProgress(inspectInk(ink, board))
+      setExportFailed(false)
+      return
+    }
+    toast.add({
+      type: "error",
+      title: "No readable variation found",
+      description: "Your original drawing is unchanged.",
+    })
   }
 
   function download() {
@@ -374,6 +414,8 @@ export function PaintBoard({
     setIndex(index + 1)
     setLength(index + 1)
     setCanClear(action !== "clear")
+    if (!index || action === "clear")
+      setHasLettering(action !== "clear" && "outline" in action)
   }
 
   function commit(action: Action) {
@@ -390,6 +432,12 @@ export function PaintBoard({
     }
     setIndex(next)
     setCanClear(next > start)
+    setHasLettering(
+      next > 0 &&
+        start === 0 &&
+        actions[0] !== "clear" &&
+        "outline" in actions[0]
+    )
     rescan(next > start)
   }
 
@@ -1237,6 +1285,16 @@ export function PaintBoard({
                 </CardDescription>
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
+                <Field orientation="horizontal">
+                  <FieldLabel htmlFor="sketch-markers">
+                    Hand-drawn QR markers
+                  </FieldLabel>
+                  <Switch
+                    id="sketch-markers"
+                    checked={board.markers === template.sketchMarkers}
+                    onCheckedChange={changeMarkers}
+                  />
+                </Field>
                 {feedback}
                 {scan === "Full size only" ? (
                   <Alert>
@@ -1257,7 +1315,18 @@ export function PaintBoard({
                   )
                 )}
               </CardContent>
-              <CardFooter>
+              <CardFooter className="flex-col gap-2">
+                {hasLettering && (
+                  <Button
+                    variant="outline"
+                    className="w-full"
+                    disabled={!verified}
+                    onClick={shuffle}
+                  >
+                    <Shuffle data-icon="inline-start" />
+                    Shuffle doodles
+                  </Button>
+                )}
                 <Button
                   className="w-full"
                   disabled={!verified}

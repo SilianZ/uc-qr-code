@@ -6,6 +6,7 @@ import {
   type Stroke,
 } from "@/lib/brush"
 import type { Action } from "@/lib/drawing-replay"
+import { drawLettering } from "@/lib/qr-lettering"
 import {
   guideRadius,
   type Point,
@@ -72,6 +73,7 @@ export function createPaperRenderer(board: Template) {
   }
   let previous: View | undefined
   let previousHeight = 0
+  let firstAction: Action | undefined
   let lastAction: Action | undefined
   let count = 0
 
@@ -103,6 +105,7 @@ export function createPaperRenderer(board: Template) {
         cache.width !== width ||
         cache.height !== height ||
         count !== end ||
+        firstAction !== history[0] ||
         lastAction !== history[end - 1]
       ) {
         if (cache.width !== width || cache.height !== height) {
@@ -118,10 +121,12 @@ export function createPaperRenderer(board: Template) {
           const action = history[i]
           if (action === "clear") continue
           if ("fixes" in action) touchUp(saved, board.cell, action.fixes)
+          else if ("outline" in action) drawLettering(saved, board, action)
           else painter(saved, action, board, true).render(action.points)
         }
         previous = view
         previousHeight = availableHeight
+        firstAction = history[0]
         lastAction = history[end - 1]
         count = end
       }
