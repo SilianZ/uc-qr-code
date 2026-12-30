@@ -187,6 +187,13 @@ export function fitLettering(
   return { outline, pen }
 }
 
+export type Illustration = {
+  accents: Path2D
+  clutter: number
+  loose: Map<number, Path2D>
+  spans: Map<number, { step: number; count: number }>
+}
+
 // Only decorate open paper. Never join a missed sample to the nearest
 // glyph or punch through a stroke; those operations leave spurs and holes.
 export function illustrate(
@@ -194,7 +201,7 @@ export function illustrate(
   board: Template,
   radius: number,
   seed: number
-) {
+): Illustration {
   const {
     cell,
     side,
@@ -385,6 +392,8 @@ export function illustrate(
     }
   }
   spans.sort((a, b) => b.length - a.length)
+  const loose = new Map<number, Path2D>()
+  const removableSpans = new Map<number, { step: number; count: number }>()
   let clutter = 0
   for (const { id, row, col, dx, dy, length } of spans) {
     const step = dy * n + dx
@@ -401,14 +410,16 @@ export function illustrate(
       const bend = direction * (count === 2 ? -0.32 : j % 2 ? -0.17 : 0.17)
       line.quadraticCurveTo(j - 0.5, bend, j, 0)
     }
-    accents.addPath(
+    const mark = new Path2D()
+    mark.addPath(
       line,
       new DOMMatrix([dx * cell, dy * cell, -dy * cell, dx * cell, x, y])
     )
+    loose.set(id, mark)
+    removableSpans.set(id, { step, count })
     for (let j = 0; j < count; j++) free[id + j * step] = 0
   }
 
-  // Unpaired marks read as quiet pen flicks, not miniature stickers.
   for (let id = 0; id < free.length; id++) {
     if (!free[id]) continue
     const x = ((id % n) + 0.5) * cell,
@@ -418,8 +429,10 @@ export function illustrate(
       Math.sin(Math.floor(id / n) * 2 + seed) * 0.38 - direction * 0.75
     const dx = Math.cos(angle) * cell * 0.1,
       dy = Math.sin(angle) * cell * 0.1
-    accents.moveTo(x - dx, y - dy)
-    accents.quadraticCurveTo(x - dy * 0.38, y + dx * 0.38, x + dx, y + dy)
+    const mark = new Path2D()
+    mark.moveTo(x - dx, y - dy)
+    mark.quadraticCurveTo(x - dy * 0.38, y + dx * 0.38, x + dx, y + dy)
+    loose.set(id, mark)
   }
-  return { accents, clutter }
+  return { accents, clutter, loose, spans: removableSpans }
 }

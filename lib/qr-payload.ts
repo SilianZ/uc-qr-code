@@ -1,4 +1,4 @@
-import type { QRCode } from "qrcode"
+import type { BitMatrix, QRCode } from "qrcode"
 import {
   getBlocksCount,
   getTotalCodewordsCount,
@@ -30,9 +30,22 @@ export function payloadMap({
   // Short blocks precede long ones. Only long blocks contribute a final byte.
   const shortSize = Math.floor(words / blocks)
   const shortBlocks = blocks - (words % blocks)
-  const n = modules.size
-  const map = new Uint8Array(n * n)
+  const map = new Uint8Array(modules.size ** 2)
   let bit = 0
+  for (const id of dataPositions(modules)) {
+    if (bit === bits.length) break
+    const word = bit >> 3
+    const depth = Math.floor(word / blocks)
+    const block = (word % blocks) + (depth === shortSize ? shortBlocks : 0)
+    const start = block * shortSize + Math.max(0, block - shortBlocks)
+    map[id] = bits[(start + depth) * 8 + (bit & 7)]
+    bit++
+  }
+  return map
+}
+
+export function* dataPositions(modules: BitMatrix) {
+  const n = modules.size
   let up = true
   for (let right = n - 1; right > 0; right -= 2) {
     if (right === 6) right--
@@ -40,16 +53,9 @@ export function payloadMap({
       const row = up ? n - 1 - i : i
       for (let col = right; col >= right - 1; col--) {
         if (modules.isReserved(row, col)) continue
-        if (bit === bits.length) return map // parity and remainder follow
-        const word = bit >> 3
-        const depth = Math.floor(word / blocks)
-        const block = (word % blocks) + (depth === shortSize ? shortBlocks : 0)
-        const start = block * shortSize + Math.max(0, block - shortBlocks)
-        map[row * n + col] = bits[(start + depth) * 8 + (bit & 7)]
-        bit++
+        yield row * n + col
       }
     }
     up = !up
   }
-  return map
 }

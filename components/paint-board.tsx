@@ -1,3 +1,4 @@
+import Image from "next/image"
 import {
   useEffect,
   useEffectEvent,
@@ -162,7 +163,11 @@ export function PaintBoard({
   const drawPaper = useMemo(() => createPaperRenderer(board), [board])
   const transition = useRef<Transition | null>(null)
   const settling = useRef<(() => void) | null>(null)
-  const canvas = useRef<HTMLCanvasElement>(null)
+  const [output] = useState(() => layer(size))
+  const [preview, setPreview] = useState<{
+    progress: Progress
+    url: string
+  } | null>(null)
   const paper = useRef<HTMLCanvasElement>(null)
   const cursor = useRef<HTMLSpanElement>(null)
   const [view, setView] = useState(art ? "preview" : "draw")
@@ -204,12 +209,30 @@ export function PaintBoard({
   const successToast = useRef<string | null>(null)
 
   useLayoutEffect(() => {
-    composite(canvas.current!.getContext("2d")!, template, ink.canvas)
+    composite(output, template, ink.canvas)
     return () => {
       cancelAnimationFrame(frame.current)
       clearTimeout(timer.current)
     }
-  }, [ink, template])
+  }, [ink, template, output])
+
+  const previewUrl = preview?.progress === progress ? preview.url : undefined
+  useEffect(() => {
+    if (view !== "preview" || previewUrl) return
+    let cancelled = false
+    output.canvas.toBlob((blob) => {
+      if (cancelled) return
+      if (!blob) return setExportFailed(true)
+      setPreview({ progress, url: URL.createObjectURL(blob) })
+    }, "image/png")
+    return () => {
+      cancelled = true
+    }
+  }, [output, progress, view, previewUrl])
+
+  useEffect(() => {
+    if (previewUrl) return () => URL.revokeObjectURL(previewUrl)
+  }, [previewUrl])
 
   const redraw = useRef<() => void>(() => {})
   useLayoutEffect(() => {
@@ -309,7 +332,7 @@ export function PaintBoard({
     invalidate()
     cancelAnimationFrame(frame.current)
     frame.current = 0
-    composite(canvas.current!.getContext("2d")!, target, ink.canvas)
+    composite(output, target, ink.canvas)
     const next = inspectInk(ink, target)
     setProgress(next)
     if (!hasInk) {
@@ -318,7 +341,7 @@ export function PaintBoard({
     }
     timer.current = window.setTimeout(() => {
       try {
-        const result = scanArtwork(canvas.current!, target)
+        const result = scanArtwork(output.canvas, target)
         if (!result) {
           readable.current = false
           setScan(
@@ -361,19 +384,19 @@ export function PaintBoard({
     const actions = history.current
     const first = actions[0]
     if (first === "clear" || !("outline" in first)) return
-    const output = layer(size)
+    const candidate = layer(size)
     // Try on the scratch layer so a failed scan never replaces the preview.
     for (let attempt = 1; attempt <= 4; attempt++) {
       const next = shuffleLettering(base, board, first, attempt)
       for (let i = 1; i < index; i++) drawAction(base, board, actions[i])
-      composite(output, board, base.canvas)
-      const result = scanArtwork(output.canvas, board)
+      composite(candidate, board, base.canvas)
+      const result = scanArtwork(candidate.canvas, board)
       if (!result || (scan === "Scan passed" && result !== "Scan passed"))
         continue
       actions[0] = next
       ink.clearRect(0, 0, side, side)
       ink.drawImage(base.canvas, 0, 0)
-      canvas.current!.getContext("2d")!.drawImage(output.canvas, 0, 0)
+      output.drawImage(candidate.canvas, 0, 0)
       setScan(result)
       setProgress(inspectInk(ink, board))
       setExportFailed(false)
@@ -387,20 +410,11 @@ export function PaintBoard({
   }
 
   function download() {
-    if (!verified || active.current) return
-    setExportFailed(false)
-    try {
-      canvas.current!.toBlob((blob) => {
-        if (!blob) return setExportFailed(true)
-        const link = document.createElement("a")
-        link.download = "qr-art.png"
-        link.href = URL.createObjectURL(blob)
-        link.click()
-        setTimeout(() => URL.revokeObjectURL(link.href), 0)
-      }, "image/png")
-    } catch {
-      setExportFailed(true)
-    }
+    if (!verified || active.current || !previewUrl) return
+    const link = document.createElement("a")
+    link.download = "qr-art.png"
+    link.href = previewUrl
+    link.click()
   }
 
   function selectColor(next: string) {
@@ -1270,13 +1284,19 @@ export function PaintBoard({
           )}
         >
           <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_21rem] lg:gap-10">
-            <canvas
-              ref={canvas}
-              width={size}
-              height={size}
-              aria-label="QR code"
-              className="aspect-square w-full rounded-xl ring-1 ring-border"
-            />
+            <div className="aspect-square w-full">
+              {previewUrl && (
+                <Image
+                  unoptimized
+                  loading="eager"
+                  src={previewUrl}
+                  width={size}
+                  height={size}
+                  alt="QR code"
+                  className="w-full rounded-xl ring-1 ring-border select-auto [-webkit-touch-callout:default]"
+                />
+              )}
+            </div>
             <Card>
               <CardHeader>
                 <CardTitle>QR image</CardTitle>
@@ -1329,7 +1349,7 @@ export function PaintBoard({
                 )}
                 <Button
                   className="w-full"
-                  disabled={!verified}
+                  disabled={!verified || !previewUrl}
                   onClick={download}
                 >
                   <Download data-icon="inline-start" />

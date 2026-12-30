@@ -2,19 +2,27 @@ import {
   composite,
   createTemplate,
   layer,
+  checkScan,
   scanArtwork,
   type Template,
   type Point,
 } from "@/lib/qr-board"
 
-import { illustrate, letterContours, fitLettering } from "@/lib/letter-strokes"
+import {
+  illustrate,
+  letterContours,
+  fitLettering,
+  type Illustration,
+} from "@/lib/letter-strokes"
 import { sketchMetrics, writeSketch } from "@/lib/sketch-script"
+import { dataPositions } from "@/lib/qr-payload"
 
 export type WritingStyle = "brush" | "sketch"
 
 const font = '700 128px "Kalam", sans-serif'
 type Line = { text: string; x: number; y: number; sx: number; sy: number }
 export type Lettering = {
+  omitted: Set<number>
   seed: number
   outline: Path2D
   pen: Path2D | null
@@ -252,7 +260,9 @@ export function shuffleLettering(
   ctx.clearRect(0, 0, board.side, board.side)
   ctx.fill(action.outline)
   if (action.pen) strokeSketch(ctx, action.pen, 2 * action.radius)
-  const { accents } = illustrate(ctx, board, action.radius, seed)
+  const { accents, loose } = illustrate(ctx, board, action.radius, seed)
+  for (const [id, mark] of loose)
+    if (!action.omitted.has(id)) accents.addPath(mark)
   strokeSketch(ctx, accents, action.radius * (action.pen ? 2 : 1.85))
   return { ...action, seed, accents }
 }
@@ -272,6 +282,76 @@ export function drawLettering(
   if (action.pen) strokeSketch(ctx, action.pen, 2 * action.radius)
   strokeSketch(ctx, action.accents, action.radius * (action.pen ? 2 : 1.85))
   ctx.restore()
+}
+
+// Each QR error-correction symbol is a byte. Spend a single symbol on
+// several marks when possible. Treat each stray line as one indivisible
+// path, even when its samples cross multiple codewords.
+async function pruneMarks(
+  { board, lettering }: Artwork,
+  { accents: base, loose, spans }: Illustration,
+  ink: CanvasRenderingContext2D,
+  output: CanvasRenderingContext2D
+) {
+  const { modules } = board
+  const wordAt = new Uint16Array(modules.size ** 2)
+  let bit = 0
+  for (const id of dataPositions(modules)) wordAt[id] = 1 + (bit++ >> 3)
+  const batches = new Map<
+    string,
+    { ids: number[]; weight: number; cost: number }
+  >()
+  for (const id of loose.keys()) {
+    const span = spans.get(id)
+    const words = new Set<number>([wordAt[id]])
+    if (span)
+      for (let j = 1; j < span.count; j++) words.add(wordAt[id + j * span.step])
+    if (words.has(0)) continue
+    const key = [...words].sort((a, b) => a - b).join(",")
+    const batch = batches.get(key) ?? { ids: [], weight: 0, cost: words.size }
+    batch.ids.push(id)
+    batch.weight += span ? span.count + 1 : 1
+    batches.set(key, batch)
+  }
+  const groups = [...batches.values()]
+    .sort((a, b) => b.weight / b.cost - a.weight / a.cost)
+    .map((batch) => batch.ids)
+  if (!groups.length) return
+  const small = layer(320)
+  small.imageSmoothingQuality = "high"
+  const { omitted } = lettering
+  async function remove(start: number, end: number) {
+    for (let i = start; i < end; i++)
+      for (const id of groups[i]) omitted.add(id)
+    const accents = new Path2D(base)
+    for (const [id, mark] of loose) if (!omitted.has(id)) accents.addPath(mark)
+    ink.clearRect(0, 0, board.side, board.side)
+    drawLettering(ink, board, { ...lettering, accents })
+    composite(output, board, ink.canvas)
+    small.drawImage(output.canvas, 0, 0, 320, 320)
+    const passed =
+      checkScan(small.canvas, board.url) &&
+      scanArtwork(output.canvas, board) === "Scan passed"
+    if (passed) lettering.accents = accents
+    else
+      for (let i = start; i < end; i++)
+        for (const id of groups[i]) omitted.delete(id)
+    const { promise, resolve } = Promise.withResolvers<void>()
+    setTimeout(resolve, 0)
+    await promise
+    return passed
+  }
+  // Search largest groups first, then try the remaining words individually
+  // on compact grids (some words may already contain a sampling error).
+  let low = 0,
+    high = groups.length + 1
+  while (low + 1 < high) {
+    const mid = (low + high) >> 1
+    if (await remove(low, mid)) low = mid
+    else high = mid
+  }
+  for (let i = high; i < Math.min(groups.length, high + 24); i++)
+    await remove(i, i + 1)
 }
 
 export async function generateLettering(
@@ -358,6 +438,7 @@ export async function generateLettering(
     .sort((a, b) => a.score - b.score)
   const output = layer(template.size)
   let best: Artwork | null = null
+  let winningMarks: Illustration | undefined
   let bestCost = Infinity
   const radii = [
     minRadius,
@@ -374,12 +455,16 @@ export async function generateLettering(
     for (const factor of radii) {
       const radius = cell * factor
       const { pen, outline } = fitLettering(ink, board, contours, paths, radius)
-      const { accents, clutter } = illustrate(ink, board, radius, seed)
+      const marks = illustrate(ink, board, radius, seed)
+      const { clutter } = marks
       // Prefer a few complete drawings over scattered fragments. A wider
       // nib should not win just because it swallows more nearby marks.
       const cost = clutter + board.modules.size * 10 * (factor - minRadius)
       if (cost >= bestCost) break
+      const accents = new Path2D(marks.accents)
+      for (const mark of marks.loose.values()) accents.addPath(mark)
       const lettering = {
+        omitted: new Set<number>(),
         seed,
         outline,
         pen,
@@ -394,6 +479,7 @@ export async function generateLettering(
       if (scan === "Scan passed") {
         best = { board, lettering, scan }
         bestCost = cost
+        winningMarks = marks
         break
       }
       if (scan && !best) best = { board, lettering, scan }
@@ -403,5 +489,7 @@ export async function generateLettering(
     setTimeout(resolve, 0)
     await promise
   }
+  if (best && winningMarks?.loose.size)
+    await pruneMarks(best, winningMarks, ink, output)
   return best
 }
